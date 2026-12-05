@@ -38,6 +38,7 @@ SOLIDWORKS always runs through `bin/sw-wine`. This wrapper starts Wine inside [b
 - gives Wine's computer name a hosts entry;
 - swaps in patched private copies of nine Wine files: `ntdll.dll`, `wininet.dll` (the 64-bit one, and the 32-bit one the Installation Manager uses), `shell32.dll`, `uxtheme.dll`, `comctl32_v6.dll`, `win32u.so` (with extra changes when you use the NVIDIA GPU), `winex11.so` and `wineserver`;
 - registers `swfiledlg.dll`, which shows KDE's file dialog (`kdialog`) for SOLIDWORKS' Open, Save As and Export dialogs.
+- registers `swtaskbar.dll`, which gives each open document its own entry under the SOLIDWORKS taskbar button, as on Windows.
 - registers `swopenfolder.exe`, so folders SOLIDWORKS opens through the Windows shell show up in Dolphin, not in Wine's file browser, and "Show in Folder" shows the file selected there.
 
 The patched copies are generated from *your* Wine's own files on first use and regenerated after a Wine update. Your system's Wine is never modified. [docs/FIXES.md](docs/FIXES.md) explains every fix: what broke, why, and what was changed.

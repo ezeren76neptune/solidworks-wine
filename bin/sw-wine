@@ -12,13 +12,15 @@
 #     comctl32_v6.dll, win32u.so, winex11.so and wineserver are bound over the system
 #     files (see docs/FIXES.md). Each copy is
 #     keyed by the hash of the system file, so a Wine update regenerates it;
-#   * Open/Save dialogs use the desktop's (KDE) file dialog, see SW_FILEDLG.
+#   * Open/Save dialogs use the desktop's (KDE) file dialog, see SW_FILEDLG;
+#   * each open document gets its own taskbar entry, as on Windows, see SW_TASKBAR.
 #
 # Environment:
 #   WINEPREFIX   prefix to use (default: <repo>/prefix)
 #   SW_GPU       nvidia = 3D view on an NVIDIA GPU via PRIME render offload (hybrid laptops);
 #                default: the system's default (integrated) GPU
 #   SW_FILEDLG   wine = Wine's own Open/Save dialogs instead of KDE's (kdialog)
+#   SW_TASKBAR   wine = no per-document taskbar entries (Wine's own TaskbarList)
 #   SW_WINE_PE   Wine's x86_64-windows directory, if it is not found automatically
 #   SW_WV2_EXTRA extra WebView2 browser arguments, e.g. --remote-debugging-port=9222 to drive the
 #                Installation Manager's pages (docs/INSTALL-STANDALONE.md). Every sw-wine command
@@ -213,7 +215,8 @@ fi
 # winex11: keep the keyboard focus where SOLIDWORKS puts it. Typing in a PropertyManager
 # number box makes SOLIDWORKS show small popups (a tooltip, a "Filter Quick Hits" suggestion
 # list); the window manager offered them the focus and Wine accepted, so the box lost the
-# focus after one character (tools/patch-winex11-focus.py).
+# focus after one character (tools/patch-winex11-focus.py). The same patch keeps the
+# per-document taskbar entries (swtaskbar.dll below) out of Alt+Tab and the pager.
 X11="$WINE_UNIX/winex11.so"
 if [ -e "$X11" ]; then
     X11_FIXED="$BUILD/winex11-focus-$(cat "$X11" "$TOOLS/patch-winex11-focus.py" | sha256sum | cut -c1-16).so"
@@ -240,6 +243,26 @@ if [ "${1:-}" = wine ] && [ -z "${SW_FILEDLG_SYNCING:-}" ] && [ -e "$BUILD/swfil
             SW_FOLDER_SYNCING=1 SW_FILEDLG_SYNCING=1 SW_PLACES_SYNCING=1 SW_NV_REG=1 "$0" wine reg add \
                 "HKLM\\Software\\Classes\\CLSID\\{$c}\\InprocServer32" /ve /d "C:\\windows\\system32\\$FD_WANT" /f >/dev/null 2>&1
     done
+fi
+
+# One taskbar entry per open document, as on Windows: tools/swtaskbar.dll serves CLSID_TaskbarList
+# over Wine's explorerframe and shows the proxy windows SOLIDWORKS registers with
+# ITaskbarList3::RegisterTab as minimized taskbar entries; picking one switches SOLIDWORKS to that
+# document. SW_TASKBAR=wine reverts. (Every nested registry call here sets SW_FOLDER_SYNCING, so
+# this runs once per start.)
+if [ "${1:-}" = wine ] && [ -z "${SW_FOLDER_SYNCING:-}" ] && [ -e "$BUILD/swtaskbar.dll" ] \
+        && [ -e "$WINEPREFIX/system.reg" ]; then
+    TB_WANT=swtaskbar.dll
+    [ "${SW_TASKBAR:-tabs}" = wine ] && TB_WANT=explorerframe.dll
+    if [ "$TB_WANT" = swtaskbar.dll ]; then
+        TB_DLL="$WINEPREFIX/drive_c/windows/system32/swtaskbar.dll"
+        # replace, never overwrite: a running SOLIDWORKS has the old file mapped
+        cmp -s "$BUILD/swtaskbar.dll" "$TB_DLL" ||
+            { cp "$BUILD/swtaskbar.dll" "$TB_DLL.new" && mv -f "$TB_DLL.new" "$TB_DLL"; }
+    fi
+    grep -i -A3 -F '[Software\\Classes\\CLSID\\{56FDF344-FD6D-11D0-958A-006097C9A090}\\InprocServer32]' "$WINEPREFIX/system.reg" | grep -qi "$TB_WANT" ||
+        SW_FOLDER_SYNCING=1 SW_WV2_SYNCING=1 SW_FILEDLG_SYNCING=1 SW_PLACES_SYNCING=1 SW_NV_REG=1 "$0" wine reg add \
+            'HKLM\Software\Classes\CLSID\{56FDF344-FD6D-11D0-958A-006097C9A090}\InprocServer32' /ve /d "C:\\windows\\system32\\$TB_WANT" /f >/dev/null 2>&1
 fi
 
 # Folders SOLIDWORKS hands to the Windows shell ("open"/"explore", e.g. showing where a file

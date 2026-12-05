@@ -1,0 +1,638 @@
+/* swtaskbar.dll: one taskbar entry per open document, as on Windows.
+ *
+ * SOLIDWORKS (like MFC's MDI frames) creates a hidden proxy window per document (class
+ * swThumbnailWnd, titled with the file name) and hands it to ITaskbarList3::RegisterTab.
+ * The Windows taskbar then lists the proxy under the program's button and, when the user
+ * picks it, activates it; the proxy's WM_ACTIVATE handler switches SOLIDWORKS to that
+ * document. Wine's RegisterTab is a stub, so the Linux taskbar only ever saw the frame.
+ *
+ * Registered (HKLM\Software\Classes\CLSID, see bin/sw-wine) as the server for
+ * CLSID_TaskbarList. Each object wraps Wine's own (explorerframe.dll) and forwards every call
+ * to it except these:
+ *   RegisterTab   puts the proxy in the taskbar (Wine's AddTab, which overrides its tool-window
+ *                 style) and shows it minimized, so it gets a taskbar entry but never a place on
+ *                 screen. patch-winex11-focus.py keeps such windows out of Alt+Tab and the pager.
+ *   SetTabActive  hides the active document's proxy: SOLIDWORKS' own taskbar entry, with its live
+ *                 preview, stands for that document, so it is not listed twice. The previously
+ *                 active document gets its minimized entry back.
+ *   UnregisterTab hides the proxy again.
+ * The frame's title as the desktop sees it starts with the document ("bolt.sldprt - SOLIDWORKS ..."
+ * instead of "SOLIDWORKS ... - [bolt.sldprt]"): Plasma cuts long titles off, and the frame's entry
+ * stands for the active document. A subclass on the frame stores the reordered title (that is what
+ * Wine hands to X11) but answers WM_GETTEXT with the program's own title, so SOLIDWORKS and its
+ * add-ins still read the title they set; other processes see the reordered one.
+ * Picking the entry makes the window manager restore the proxy; Wine turns that into
+ * WM_SYSCOMMAND SC_RESTORE, which the proxy's subclass answers by bringing the frame forward
+ * and sending the proxy WM_ACTIVATE instead of restoring it. Wine takes the window manager's
+ * restore as the state it wants from then on, so the subclass also re-applies the (unchanged)
+ * minimized state, which makes Wine ask the window manager to minimize the proxy again;
+ * otherwise Wine sent SC_RESTORE over and over and SOLIDWORKS spun.
+ *
+ * Previews. Plasma's preview of a minimized window is what that window last drew, and a proxy that
+ * only ever existed minimized showed black. So each time an entry comes (back), its proxy draws a
+ * picture first: the program is asked for one as the Windows taskbar would ask
+ * (WM_DWMSENDICONICTHUMBNAIL; its DwmSetIconicThumbnail import, a stub in Wine, is pointed here),
+ * then the proxy is shown, made all but transparent, painted, minimized and made opaque again. Two
+ * details matter (found under a headless KWin): the window must be shown before it is made layered,
+ * or Wine never draws it, and its alpha must be 1, not 0, or KWin asks it for no frame. Without a
+ * usable picture the preview is a card with the document's name. If the file C:\swtaskbar.log
+ * exists, what happened to the pictures is appended to it. Test: tools/debug/thumbharness.py.
+ *
+ * Built by build-pe.sh with MinGW. Exports DllGetClassObject, DllCanUnloadNow. */
+#define COBJMACROS
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <dwmapi.h>
+
+static const WCHAR prop_frame[] = L"swtaskbar.frame", prop_proc[] = L"swtaskbar.proc";
+static const WCHAR prop_active[] = L"swtaskbar.active";    /* on the frame: the active document's proxy */
+static const WCHAR prop_title[] = L"swtaskbar.title";      /* on the frame: its own title, when reordered */
+
+struct taskbar
+{
+    ITaskbarList4 ITaskbarList4_iface;
+    LONG ref;
+    ITaskbarList4 *inner;
+};
+
+static struct taskbar *impl(ITaskbarList4 *iface) { return CONTAINING_RECORD(iface, struct taskbar, ITaskbarList4_iface); }
+
+#define PREVIEW_TIMER 0x5357          /* on the program's proxy window */
+#define PREVIEW_W 400
+#define PREVIEW_H 250
+
+static const WCHAR prop_preview[] = L"swtaskbar.preview";
+struct preview { HBITMAP picture; int stage; };   /* stage 0: idle */
+static ITaskbarList4 *wine_taskbar;   /* Wine's own, to make an entry anew */
+
+static void note(const char *what, int a, int b)
+{
+    HANDLE f = CreateFileW(L"C:\\swtaskbar.log", FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    char line[128];
+    DWORD n;
+
+    if (f == INVALID_HANDLE_VALUE) return;
+    n = wsprintfA(line, "%s %d %d\r\n", what, a, b);
+    WriteFile(f, line, n, &n, NULL);
+    CloseHandle(f);
+}
+
+typedef HRESULT (WINAPI *set_thumbnail_t)(HWND, HBITMAP, DWORD);
+static set_thumbnail_t real_set_thumbnail;
+
+static HRESULT WINAPI keep_thumbnail(HWND hwnd, HBITMAP bitmap, DWORD flags)
+{
+    struct preview *pv = GetPropW(hwnd, prop_preview);
+    HBITMAP copy;
+    BITMAP bm = {0};
+
+    if (!pv) return real_set_thumbnail ? real_set_thumbnail(hwnd, bitmap, flags) : S_OK;
+    if ((copy = CopyImage(bitmap, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION)))
+    {
+        if (pv->picture) DeleteObject(pv->picture);
+        pv->picture = copy;
+        GetObjectW(copy, sizeof(bm), &bm);
+    }
+    note("picture received", bm.bmWidth, bm.bmHeight);
+    return S_OK;
+}
+
+/* point the module's import of dwmapi!DwmSetIconicThumbnail at keep_thumbnail */
+static BOOL hook_thumbnails(HMODULE module)
+{
+    BYTE *base = (BYTE *)module;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY dir;
+    IMAGE_IMPORT_DESCRIPTOR *d;
+
+    if (!base) return FALSE;
+    nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return FALSE;
+    for (d = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); d->Name; d++)
+    {
+        IMAGE_THUNK_DATA *name, *func;
+        if (lstrcmpiA((char *)(base + d->Name), "dwmapi.dll") || !d->OriginalFirstThunk) continue;
+        name = (IMAGE_THUNK_DATA *)(base + d->OriginalFirstThunk);
+        func = (IMAGE_THUNK_DATA *)(base + d->FirstThunk);
+        for (; name->u1.AddressOfData; name++, func++)
+        {
+            DWORD old;
+            if (IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal) ||
+                lstrcmpA((char *)((IMAGE_IMPORT_BY_NAME *)(base + name->u1.AddressOfData))->Name, "DwmSetIconicThumbnail"))
+                continue;
+            if (func->u1.Function == (ULONG_PTR)keep_thumbnail) return TRUE;
+            if (!VirtualProtect(&func->u1.Function, sizeof(func->u1.Function), PAGE_READWRITE, &old)) return FALSE;
+            real_set_thumbnail = (set_thumbnail_t)func->u1.Function;
+            func->u1.Function = (ULONG_PTR)keep_thumbnail;
+            VirtualProtect(&func->u1.Function, sizeof(func->u1.Function), old, &old);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* a picture that is black all over says nothing: show the name instead */
+static BOOL blank(HBITMAP bitmap)
+{
+    DIBSECTION ds;
+    const DWORD *pixel;
+    int i, n;
+
+    if (GetObjectW(bitmap, sizeof(ds), &ds) != sizeof(ds) || ds.dsBm.bmBitsPixel != 32 || !ds.dsBm.bmBits) return FALSE;
+    pixel = ds.dsBm.bmBits;
+    n = ds.dsBm.bmWidth * ds.dsBm.bmHeight;
+    for (i = 0; i < n; i += 17)
+        if (pixel[i] & 0x00ffffff) return FALSE;
+    return TRUE;
+}
+
+static void paint_preview(HWND hwnd, struct preview *pv)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps), mem;
+    HBRUSH back = CreateSolidBrush(RGB(43, 45, 49));
+    HGDIOBJ old;
+    BITMAP bm;
+    RECT r;
+
+    GetClientRect(hwnd, &r);
+    FillRect(dc, &r, back);
+    DeleteObject(back);
+    if (pv->picture && !blank(pv->picture) && GetObjectW(pv->picture, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0)
+    {
+        int w = r.right, h = MulDiv(bm.bmHeight, r.right, bm.bmWidth);
+        if (h > r.bottom) { h = r.bottom; w = MulDiv(bm.bmWidth, r.bottom, bm.bmHeight); }
+        mem = CreateCompatibleDC(dc);
+        old = SelectObject(mem, pv->picture);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, NULL);
+        StretchBlt(dc, (r.right - w) / 2, (r.bottom - h) / 2, w, h, mem, 0, 0, bm.bmWidth, bm.bmHeight, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteDC(mem);
+    }
+    else
+    {
+        WCHAR title[MAX_PATH] = L"";
+        HFONT font = CreateFontW(-28, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        GetWindowTextW(hwnd, title, MAX_PATH);
+        old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(235, 235, 235));
+        InflateRect(&r, -16, -16);
+        DrawTextW(dc, title, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+    EndPaint(hwnd, &ps);
+}
+
+/* cancel a picture being drawn and leave the proxy hidden */
+static void stop_preview(HWND tab)
+{
+    struct preview *pv = GetPropW(tab, prop_preview);
+
+    if (!pv || !pv->stage) return;
+    KillTimer(tab, PREVIEW_TIMER);
+    pv->stage = 0;
+    ShowWindow(tab, SW_HIDE);
+}
+
+/* give a hidden proxy its minimized entry, with a picture; in steps, from a timer */
+static void start_preview(HWND tab)
+{
+    struct preview *pv = GetPropW(tab, prop_preview);
+
+    if (!pv) { ShowWindow(tab, SW_SHOWMINNOACTIVE); return; }
+    pv->stage = 1;
+    SetTimer(tab, PREVIEW_TIMER, 1000, NULL);
+}
+
+/* A proxy that was picked has an X11 window the desktop remembers as minimized, and nothing Wine draws on
+   it afterwards shows: give it a new one, as a first-time proxy has. Wine drops the X11 window of a
+   message-only window. */
+static void renew_window(HWND tab)
+{
+    MSG msg;
+
+    SetWindowLongPtrW(tab, GWL_STYLE, GetWindowLongPtrW(tab, GWL_STYLE) & ~(LONG_PTR)WS_MINIMIZE);
+    SetParent(tab, HWND_MESSAGE);
+    SetParent(tab, GetDesktopWindow());
+    SetWindowPos(tab, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (wine_taskbar) ITaskbarList4_AddTab(wine_taskbar, tab);
+    PeekMessageW(&msg, 0, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+}
+
+static void preview_step(HWND tab, HWND frame, struct preview *pv)
+{
+    if (pv->stage == 1)
+    {
+        MONITORINFO mi = { sizeof(mi) };
+        RECT r = { 0, 0, PREVIEW_W, PREVIEW_H };
+        LONG_PTR ex;
+
+        SendMessageW(tab, WM_DWMSENDICONICTHUMBNAIL, 0, MAKELPARAM(PREVIEW_H, PREVIEW_W));
+        if (IsIconic(tab)) renew_window(tab);     /* it was picked: hidden but still flagged minimized */
+        ex = GetWindowLongPtrW(tab, GWL_EXSTYLE) & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        SetWindowLongPtrW(tab, GWL_EXSTYLE, ex);
+        AdjustWindowRectEx(&r, GetWindowLongW(tab, GWL_STYLE), FALSE, ex);
+        GetMonitorInfoW(MonitorFromWindow(frame, MONITOR_DEFAULTTOPRIMARY), &mi);
+        pv->stage = 2;      /* before showing: the show itself can send WM_ACTIVATE, which must not switch documents */
+        /* SetWindowPos, not ShowWindow: it never asks the desktop to focus the proxy */
+        SetWindowPos(tab, 0, (mi.rcWork.left + mi.rcWork.right - (r.right - r.left)) / 2,
+                     (mi.rcWork.top + mi.rcWork.bottom - (r.bottom - r.top)) / 2, r.right - r.left, r.bottom - r.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (pv->stage != 2) return;
+        SetWindowLongPtrW(tab, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+        SetLayeredWindowAttributes(tab, 0, 1, LWA_ALPHA);
+        InvalidateRect(tab, NULL, TRUE);
+        UpdateWindow(tab);
+        SetTimer(tab, PREVIEW_TIMER, 800, NULL);
+    }
+    else if (pv->stage == 2)
+    {
+        ShowWindow(tab, SW_SHOWMINNOACTIVE);
+        pv->stage = 3;
+        SetTimer(tab, PREVIEW_TIMER, 800, NULL);
+    }
+    else
+    {
+        FLASHWINFO quiet = { sizeof(quiet), tab, FLASHW_STOP, 0, 0 };
+        if (pv->stage == 3) SetLayeredWindowAttributes(tab, 0, 255, LWA_ALPHA);
+        FlashWindowEx(&quiet);      /* drop a "wants attention" mark the desktop may have put on the entry */
+        KillTimer(tab, PREVIEW_TIMER);
+        pv->stage = 0;
+        note("entry ready", pv->picture != NULL, pv->picture ? !blank(pv->picture) : 0);
+    }
+}
+
+/* The active document has no entry of its own; the one that was active gets its entry back. */
+static void set_active(HWND frame, HWND tab)
+{
+    HWND old = GetPropW(frame, prop_active);
+
+    if (old == tab) return;
+    SetPropW(frame, prop_active, tab);
+    if (old && GetPropW(old, prop_frame) == frame && !IsWindowVisible(old)) start_preview(old);
+    if (tab) stop_preview(tab);
+    if (tab && IsIconic(tab)) ShowWindow(tab, SW_HIDE);
+}
+
+/* The user picked the document's taskbar entry: show SOLIDWORKS with that document. */
+static void activate_tab(HWND tab, HWND frame, WNDPROC proc)
+{
+    /* still minimized on the Win32 side: a frame change makes Wine request that from the window manager */
+    SetWindowPos(tab, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    if (IsIconic(frame)) ShowWindow(frame, SW_RESTORE);
+    SetForegroundWindow(frame);
+    CallWindowProcW(proc, tab, WM_ACTIVATE, WA_CLICKACTIVE, 0);
+    set_active(frame, tab);     /* in case the program does not call SetTabActive for it */
+}
+
+static LRESULT CALLBACK tab_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WNDPROC proc = GetPropW(hwnd, prop_proc);
+    HWND frame = GetPropW(hwnd, prop_frame);
+    struct preview *pv = GetPropW(hwnd, prop_preview);
+
+    if (pv && frame)
+    {
+        if (msg == WM_TIMER && wp == PREVIEW_TIMER) { preview_step(hwnd, frame, pv); return 0; }
+        if (msg == WM_PAINT) { paint_preview(hwnd, pv); return 0; }
+        if (msg == WM_ERASEBKGND) return 1;
+        /* minimizing must leave the picture as it is: Wine would shrink the window to its minimized box and
+           paint that over the top left corner */
+        if (pv->stage && msg == WM_NCPAINT && IsIconic(hwnd)) return 0;
+        if (pv->stage == 2 && msg == WM_WINDOWPOSCHANGING && IsIconic(hwnd))
+        {
+            ((WINDOWPOS *)lp)->flags |= SWP_NOSIZE | SWP_NOMOVE | SWP_NOREDRAW;
+            return 0;
+        }
+        /* while the proxy is on screen to be drawn (stage 2), it must not switch documents */
+        if (pv->stage == 2 && msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE) return 0;
+        if (pv->stage == 2 && msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    }
+    if (msg == WM_SYSCOMMAND && frame && ((wp & 0xfff0) == SC_RESTORE || (wp & 0xfff0) == SC_MAXIMIZE))
+    {
+        activate_tab(hwnd, frame, proc);
+        return 0;   /* stay minimized */
+    }
+    if (msg == WM_NCDESTROY)
+    {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)proc);
+        RemovePropW(hwnd, prop_proc);
+        RemovePropW(hwnd, prop_frame);
+        if ((pv = RemovePropW(hwnd, prop_preview)))
+        {
+            KillTimer(hwnd, PREVIEW_TIMER);
+            if (pv->picture) DeleteObject(pv->picture);
+            HeapFree(GetProcessHeap(), 0, pv);
+        }
+    }
+    return CallWindowProcW(proc, hwnd, msg, wp, lp);
+}
+
+/* "App - [Document]" -> "Document - App"; FALSE for any other title */
+static BOOL document_first(const WCHAR *text, WCHAR *out, size_t size)
+{
+    const WCHAR *sep = wcsstr(text, L" - [");
+    size_t len = wcslen(text), app, doc;
+
+    if (!sep || text[len - 1] != L']') return FALSE;
+    app = sep - text;
+    doc = len - 1 - (app + 4);
+    if (!doc || doc + 3 + app + 1 > size) return FALSE;
+    memcpy(out, sep + 4, doc * sizeof(WCHAR));
+    memcpy(out + doc, L" - ", 3 * sizeof(WCHAR));
+    memcpy(out + doc + 3, text, app * sizeof(WCHAR));
+    out[doc + 3 + app] = 0;
+    return TRUE;
+}
+
+/* After the program set its title: store the reordered one, keep the program's for WM_GETTEXT */
+static void reorder_title(HWND frame)
+{
+    WCHAR text[512], shown[512], *copy;
+
+    /* the title as stored: SOLIDWORKS' frame stores its own "SOLIDWORKS ... - [doc]", not the text it was sent */
+    if (!InternalGetWindowText(frame, text, ARRAYSIZE(text)) || !document_first(text, shown, ARRAYSIZE(shown))) return;
+    if (!(copy = HeapAlloc(GetProcessHeap(), 0, (wcslen(text) + 1) * sizeof(WCHAR)))) return;
+    wcscpy(copy, text);
+    DefWindowProcW(frame, WM_SETTEXT, 0, (LPARAM)shown);   /* stores it and updates the X11 title */
+    SetPropW(frame, prop_title, copy);
+}
+
+static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WNDPROC proc = GetPropW(hwnd, prop_proc);
+    WCHAR *title = GetPropW(hwnd, prop_title);
+    LRESULT ret;
+
+    switch (msg)
+    {
+    case WM_SETTEXT:    /* the program sees and stores its own title first */
+        HeapFree(GetProcessHeap(), 0, RemovePropW(hwnd, prop_title));
+        ret = CallWindowProcW(proc, hwnd, msg, wp, lp);
+        reorder_title(hwnd);
+        return ret;
+    case WM_GETTEXT:
+        if (!title) break;
+        if (!wp) return 0;
+        lstrcpynW((WCHAR *)lp, title, wp);
+        return wcslen((WCHAR *)lp);
+    case WM_GETTEXTLENGTH:
+        if (title) return wcslen(title);
+        break;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)proc);
+        RemovePropW(hwnd, prop_proc);
+        HeapFree(GetProcessHeap(), 0, RemovePropW(hwnd, prop_title));
+        break;
+    }
+    return CallWindowProcW(proc, hwnd, msg, wp, lp);
+}
+
+static void subclass_frame(HWND frame)
+{
+    if (GetPropW(frame, prop_proc)) return;
+    SetPropW(frame, prop_proc, (HANDLE)SetWindowLongPtrW(frame, GWLP_WNDPROC, (LONG_PTR)frame_proc));
+    reorder_title(frame);
+}
+
+static HRESULT WINAPI taskbar_QueryInterface(ITaskbarList4 *iface, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ITaskbarList) || IsEqualIID(riid, &IID_ITaskbarList2) ||
+        IsEqualIID(riid, &IID_ITaskbarList3) || IsEqualIID(riid, &IID_ITaskbarList4))
+    {
+        *ppv = iface;
+        ITaskbarList4_AddRef(iface);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI taskbar_AddRef(ITaskbarList4 *iface)
+{
+    return InterlockedIncrement(&impl(iface)->ref);
+}
+
+static ULONG WINAPI taskbar_Release(ITaskbarList4 *iface)
+{
+    struct taskbar *t = impl(iface);
+    ULONG ref = InterlockedDecrement(&t->ref);
+    if (!ref)
+    {
+        ITaskbarList4_Release(t->inner);
+        HeapFree(GetProcessHeap(), 0, t);
+    }
+    return ref;
+}
+
+static HRESULT WINAPI taskbar_HrInit(ITaskbarList4 *iface)
+{
+    return ITaskbarList4_HrInit(impl(iface)->inner);
+}
+
+static HRESULT WINAPI taskbar_AddTab(ITaskbarList4 *iface, HWND hwnd)
+{
+    return ITaskbarList4_AddTab(impl(iface)->inner, hwnd);
+}
+
+static HRESULT WINAPI taskbar_DeleteTab(ITaskbarList4 *iface, HWND hwnd)
+{
+    return ITaskbarList4_DeleteTab(impl(iface)->inner, hwnd);
+}
+
+static HRESULT WINAPI taskbar_ActivateTab(ITaskbarList4 *iface, HWND hwnd)
+{
+    return ITaskbarList4_ActivateTab(impl(iface)->inner, hwnd);
+}
+
+static HRESULT WINAPI taskbar_SetActiveAlt(ITaskbarList4 *iface, HWND hwnd)
+{
+    return ITaskbarList4_SetActiveAlt(impl(iface)->inner, hwnd);
+}
+
+static HRESULT WINAPI taskbar_MarkFullscreenWindow(ITaskbarList4 *iface, HWND hwnd, BOOL fullscreen)
+{
+    return ITaskbarList4_MarkFullscreenWindow(impl(iface)->inner, hwnd, fullscreen);
+}
+
+static HRESULT WINAPI taskbar_SetProgressValue(ITaskbarList4 *iface, HWND hwnd, ULONGLONG done, ULONGLONG total)
+{
+    return ITaskbarList4_SetProgressValue(impl(iface)->inner, hwnd, done, total);
+}
+
+static HRESULT WINAPI taskbar_SetProgressState(ITaskbarList4 *iface, HWND hwnd, TBPFLAG flags)
+{
+    return ITaskbarList4_SetProgressState(impl(iface)->inner, hwnd, flags);
+}
+
+static HRESULT WINAPI taskbar_RegisterTab(ITaskbarList4 *iface, HWND tab, HWND frame)
+{
+    if (!IsWindow(tab) || !IsWindow(frame)) return E_INVALIDARG;
+    if (GetWindowThreadProcessId(frame, NULL) == GetCurrentThreadId()) subclass_frame(frame);
+    SetPropW(tab, prop_frame, frame);
+    if (!GetPropW(tab, prop_proc))
+        SetPropW(tab, prop_proc, (HANDLE)SetWindowLongPtrW(tab, GWLP_WNDPROC, (LONG_PTR)tab_proc));
+    if (!wine_taskbar)
+    {
+        wine_taskbar = impl(iface)->inner;
+        ITaskbarList4_AddRef(wine_taskbar);
+    }
+    if (!GetPropW(tab, prop_preview))
+        SetPropW(tab, prop_preview, HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(struct preview)));
+    /* the code that answers the thumbnail request is in the module of the proxy's class (SOLIDWORKS: sldwin7helperu.dll) */
+    if (!hook_thumbnails((HMODULE)GetClassLongPtrW(tab, GCLP_HMODULE)) &&
+        !hook_thumbnails(GetModuleHandleW(L"sldwin7helperu.dll")))
+        note("no thumbnail import found", 0, 0);
+    /* A proxy is a hidden window; never minimize one the program shows itself. Wine leaves a minimized
+       window's taskbar state alone, so mark it first: AddTab needs the (still unmapped) X11 window that
+       SetWindowPos creates, and reaches it as a message sent back to this thread through explorer.exe. */
+    if (!IsWindowVisible(tab))
+    {
+        MSG msg;
+        SetWindowPos(tab, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        ITaskbarList4_AddTab(impl(iface)->inner, tab);
+        PeekMessageW(&msg, 0, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        if (GetPropW(frame, prop_active) != tab) start_preview(tab);
+    }
+    else ITaskbarList4_AddTab(impl(iface)->inner, tab);
+    return S_OK;
+}
+
+static HRESULT WINAPI taskbar_UnregisterTab(ITaskbarList4 *iface, HWND tab)
+{
+    HWND frame;
+
+    if (!IsWindow(tab)) return E_INVALIDARG;
+    if (!(frame = RemovePropW(tab, prop_frame))) return S_OK;
+    if (GetPropW(frame, prop_active) == tab) RemovePropW(frame, prop_active);
+    stop_preview(tab);
+    if (IsIconic(tab)) ShowWindow(tab, SW_HIDE);
+    return S_OK;
+}
+
+static HRESULT WINAPI taskbar_SetTabOrder(ITaskbarList4 *iface, HWND tab, HWND before)
+{
+    return ITaskbarList4_SetTabOrder(impl(iface)->inner, tab, before);
+}
+
+static HRESULT WINAPI taskbar_SetTabActive(ITaskbarList4 *iface, HWND tab, HWND frame, DWORD reserved)
+{
+    if (tab && GetPropW(tab, prop_frame) == frame) set_active(frame, tab);
+    return ITaskbarList4_SetTabActive(impl(iface)->inner, tab, frame, reserved);
+}
+
+static HRESULT WINAPI taskbar_ThumbBarAddButtons(ITaskbarList4 *iface, HWND hwnd, UINT count, LPTHUMBBUTTON buttons)
+{
+    return ITaskbarList4_ThumbBarAddButtons(impl(iface)->inner, hwnd, count, buttons);
+}
+
+static HRESULT WINAPI taskbar_ThumbBarUpdateButtons(ITaskbarList4 *iface, HWND hwnd, UINT count, LPTHUMBBUTTON buttons)
+{
+    return ITaskbarList4_ThumbBarUpdateButtons(impl(iface)->inner, hwnd, count, buttons);
+}
+
+static HRESULT WINAPI taskbar_ThumbBarSetImageList(ITaskbarList4 *iface, HWND hwnd, HIMAGELIST himl)
+{
+    return ITaskbarList4_ThumbBarSetImageList(impl(iface)->inner, hwnd, himl);
+}
+
+static HRESULT WINAPI taskbar_SetOverlayIcon(ITaskbarList4 *iface, HWND hwnd, HICON icon, LPCWSTR text)
+{
+    return ITaskbarList4_SetOverlayIcon(impl(iface)->inner, hwnd, icon, text);
+}
+
+static HRESULT WINAPI taskbar_SetThumbnailTooltip(ITaskbarList4 *iface, HWND hwnd, LPCWSTR tip)
+{
+    return ITaskbarList4_SetThumbnailTooltip(impl(iface)->inner, hwnd, tip);
+}
+
+static HRESULT WINAPI taskbar_SetThumbnailClip(ITaskbarList4 *iface, HWND hwnd, RECT *clip)
+{
+    return ITaskbarList4_SetThumbnailClip(impl(iface)->inner, hwnd, clip);
+}
+
+static HRESULT WINAPI taskbar_SetTabProperties(ITaskbarList4 *iface, HWND tab, STPFLAG flags)
+{
+    return ITaskbarList4_SetTabProperties(impl(iface)->inner, tab, flags);
+}
+
+static const ITaskbarList4Vtbl taskbar_vtbl =
+{
+    taskbar_QueryInterface, taskbar_AddRef, taskbar_Release, taskbar_HrInit, taskbar_AddTab, taskbar_DeleteTab,
+    taskbar_ActivateTab, taskbar_SetActiveAlt, taskbar_MarkFullscreenWindow, taskbar_SetProgressValue,
+    taskbar_SetProgressState, taskbar_RegisterTab, taskbar_UnregisterTab, taskbar_SetTabOrder, taskbar_SetTabActive,
+    taskbar_ThumbBarAddButtons, taskbar_ThumbBarUpdateButtons, taskbar_ThumbBarSetImageList, taskbar_SetOverlayIcon,
+    taskbar_SetThumbnailTooltip, taskbar_SetThumbnailClip, taskbar_SetTabProperties
+};
+
+static HRESULT WINAPI factory_QueryInterface(IClassFactory *iface, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IClassFactory))
+    {
+        *ppv = iface;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG WINAPI factory_AddRef(IClassFactory *iface) { return 2; }
+static ULONG WINAPI factory_Release(IClassFactory *iface) { return 1; }
+
+static HRESULT WINAPI factory_CreateInstance(IClassFactory *iface, IUnknown *outer, REFIID riid, void **ppv)
+{
+    HRESULT (WINAPI *get_class)(REFCLSID, REFIID, void **);
+    IClassFactory *cf;
+    struct taskbar *t;
+    HMODULE wine;
+    HRESULT hr;
+
+    *ppv = NULL;
+    if (outer) return CLASS_E_NOAGGREGATION;
+    if (!(wine = LoadLibraryW(L"explorerframe.dll")) ||
+        !(get_class = (void *)GetProcAddress(wine, "DllGetClassObject"))) return CLASS_E_CLASSNOTAVAILABLE;
+    if (FAILED(hr = get_class(&CLSID_TaskbarList, &IID_IClassFactory, (void **)&cf))) return hr;
+    if (!(t = HeapAlloc(GetProcessHeap(), 0, sizeof(*t))))
+    {
+        IClassFactory_Release(cf);
+        return E_OUTOFMEMORY;
+    }
+    hr = IClassFactory_CreateInstance(cf, NULL, &IID_ITaskbarList4, (void **)&t->inner);
+    IClassFactory_Release(cf);
+    if (FAILED(hr))
+    {
+        HeapFree(GetProcessHeap(), 0, t);
+        return hr;
+    }
+    t->ITaskbarList4_iface.lpVtbl = (ITaskbarList4Vtbl *)&taskbar_vtbl;
+    t->ref = 1;
+    hr = ITaskbarList4_QueryInterface(&t->ITaskbarList4_iface, riid, ppv);
+    ITaskbarList4_Release(&t->ITaskbarList4_iface);
+    return hr;
+}
+
+static HRESULT WINAPI factory_LockServer(IClassFactory *iface, BOOL lock) { return S_OK; }
+
+static const IClassFactoryVtbl factory_vtbl =
+{
+    factory_QueryInterface, factory_AddRef, factory_Release, factory_CreateInstance, factory_LockServer
+};
+static IClassFactory factory = { (IClassFactoryVtbl *)&factory_vtbl };
+
+HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **ppv)
+{
+    *ppv = NULL;
+    if (!IsEqualCLSID(clsid, &CLSID_TaskbarList)) return CLASS_E_CLASSNOTAVAILABLE;
+    return IClassFactory_QueryInterface(&factory, riid, ppv);
+}
+
+HRESULT WINAPI DllCanUnloadNow(void)
+{
+    return S_FALSE;   /* subclassed proxy windows point into this DLL */
+}

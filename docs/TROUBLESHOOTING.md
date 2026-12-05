@@ -36,6 +36,11 @@ Dassault's own logs are in:
 | "Segoe UI is not available" when opening parts | The font replacements are missing from the prefix (older installs): re-run the font lines of `install/setup-prefix.sh`. The message itself is harmless |
 | Typing in a PropertyManager box keeps only the first character | The patched `winex11.so` isn't in use: look for a `patch-winex11-focus` message in the wrapper's output |
 | Open/Save show Wine's dialog instead of KDE's | `tools/build/swfiledlg.dll` is missing (run `tools/build-pe.sh`), `kdialog` isn't installed, or `SW_FILEDLG=wine` is set. The wrapper re-registers the DLL on the next start |
+| Hovering the SOLIDWORKS taskbar button shows no entry per document | `tools/build/swtaskbar.dll` is missing (run `tools/build-pe.sh`), or `SW_TASKBAR=wine` is set. The wrapper registers the DLL when it starts, so restart SOLIDWORKS after building it |
+| SOLIDWORKS uses a full CPU core or stops responding after you pick a document in the taskbar | A restore loop between Wine and the window manager in the first `swtaskbar.dll`: run `tools/build-pe.sh` and restart SOLIDWORKS. `SW_TASKBAR=wine` turns the entries off. `tools/tests/taskbar-harness.sh` checks for it without SOLIDWORKS or your desktop |
+| Each open document also shows up in Alt+Tab | The patched `winex11.so` isn't in use: look for "taskbar-only tool windows skip Alt+Tab" in the `patch-winex11-focus` output |
+| The document you are working in has no entry of its own under the SOLIDWORKS taskbar button | Expected: SOLIDWORKS' own entry, with its live preview and the document's name first in its title, stands for the active document (see [FIXES.md](FIXES.md)) |
+| A document's taskbar preview is black | Known limit for an entry that comes back after it was picked. Otherwise create `C:\swtaskbar.log` in the prefix and restart SOLIDWORKS: the DLL appends what happened to each picture |
 | `wineserver -w` never returns | Expected once the 3DEXPERIENCE Launcher service runs. Use `bin/sw-wine wineserver -k` |
 | The installer stops on an MSI other than SOLIDWORKS | Find the failing action in the MSI log (`/l*v`). The tools `C:\swtools\msisql.exe` and `msifeat.exe` (from `install/build-msi-tools.sh`) can query and edit MSI tables under Wine, as `install/patch-msis.sh` does |
 

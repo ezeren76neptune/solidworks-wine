@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Keep the keyboard focus where SOLIDWORKS puts it (two fixes in winex11.so).
+"""Keep the keyboard focus where SOLIDWORKS puts it (two fixes in winex11.so), and keep
+per-document taskbar entries out of Alt+Tab (a third).
 
 usage: patch-winex11-focus.py IN.so OUT.so
 
@@ -33,7 +34,16 @@ request is skipped only when the window is not actually changing (hwnd ==
 previous); otherwise it is sent, and Wine ignores the stale popup activation
 until the window manager confirms the new one.
 
-The stub goes in the unused tail of the executable segment's last page, which
+3. Keep per-document taskbar entries out of Alt+Tab. tools/swtaskbar.dll shows the
+proxy windows SOLIDWORKS registers with ITaskbarList3::RegisterTab minimized, and
+puts them in the taskbar with Wine's AddTab, which overrides their tool-window
+style. Wine then drops every skip flag, so each document would also get an Alt+Tab
+and pager entry beside the SOLIDWORKS window itself. update_net_wm_states() now
+adds _KDE_NET_WM_STATE_SKIP_SWITCHER and _NET_WM_STATE_SKIP_PAGER (not
+SKIP_TASKBAR) for a tool window (WS_EX_TOOLWINDOW) added with AddTab; other
+windows added with AddTab keep their Alt+Tab entry.
+
+The stubs go in the unused tail of the executable segment's last page, which
 is extended to cover it. Exits non-zero, writing nothing, if the build does
 not look as expected.
 """
@@ -51,6 +61,10 @@ GET_WINDOW_LONG_W = 10     # NtUserCallHwndParam_GetWindowLongW in Wine 11's ntu
 ACTIVE = re.compile(rb'\x49\x39\x84\x24....(\x0f\x84(....))\x48\x85\xdb\x74', re.S)
 EPILOGUE = bytes.fromhex('488d65d8' '5b' '415c' '415d' '415e' '415f' '5d' 'c3')
 REQ = b'requesting _NET_ACTIVE_WINDOW %p/%lx serial'
+# update_net_wm_states(data=rbx): test $WS_EX_TOPMOST,%dl (rdx = ex_style); cmovne; movzbl flags(%rbx),%eax;
+#   test $add_taskbar,%al; jne set; test $skip_taskbar,%al; je ...; or $SKIP_TASKBAR|SKIP_PAGER|SKIP_SWITCHER,%ecx;
+#   set: mov %rbx,%rdi; mov %ecx,%esi; call window_set_net_wm_state
+NETSTATE = re.compile(rb'\xf6\xc2\x08\x0f\x45\xc8\x0f\xb6\x83(....)\xa8\x40\x75\x07\xa8\x20\x74.\x83\xc9\x31\x48\x89\xdf\x89\xce(\xe8....)', re.S)
 
 
 def main(src, dst):
@@ -126,18 +140,35 @@ def main(src, dst):
     s2 = (b'\x4c\x39\xfb'                                          # cmp %r15,%rbx      same window?
           + b'\x0f\x84' + struct.pack('<i', ret - (cave2 + 9))        # je return
           + b'\xe9' + struct.pack('<i', (je + 6) - (cave2 + 14)))      # jmp on: send the request
-    end = cave2 + len(s2)
+    # 3: update_net_wm_states
+    ns = list(NETSTATE.finditer(d))
+    if len(ns) != 1:
+        return 'expected one update_net_wm_states taskbar check, found %d' % len(ns)
+    flags = struct.unpack('<i', ns[0].group(1))[0]
+    call3 = ns[0].start(2)
+    set_state = call3 + 5 + struct.unpack_from('<i', d, call3 + 1)[0]
+    cave3 = (cave2 + len(s2) + 15) & ~15
+    s3 = (b'\xf6\x87' + struct.pack('<i', flags) + b'\x40'      # testb $add_taskbar,flags(%rdi)
+          + b'\x74\x08'                                         # je set
+          + b'\xf6\xc2\x80'                                     # test $WS_EX_TOOLWINDOW,%dl
+          + b'\x74\x03'                                         # je set
+          + b'\x83\xce\x11')                                    # or $SKIP_SWITCHER|SKIP_PAGER,%esi
+    s3 += b'\xe9' + struct.pack('<i', set_state - (cave3 + len(s3) + 5))
+    end = cave3 + len(s3)
     nxt = min([l[2] for l in loads if l[2] > off] or [len(d)])
     if end > ((off + fsz + 0xfff) & ~0xfff) or end > nxt or any(d[off + fsz:end]):
         return 'no room after the executable segment'
 
     d[cave:cave + len(s)] = s
-    d[cave2:end] = s2
+    d[cave2:cave2 + len(s2)] = s2
+    d[cave3:end] = s3
+    d[call3 + 1:call3 + 5] = struct.pack('<i', cave3 - (call3 + 5))
     d[call + 1:call + 5] = struct.pack('<i', cave - (call + 5))
     d[je + 2:je + 6] = struct.pack('<i', cave2 - (je + 6))
     struct.pack_into('<QQ', d, ph + 32, end - off, end - off)               # p_filesz, p_memsz
     open(dst, 'wb').write(d)
-    print('%s: WM_TAKE_FOCUS refused for caption-less popups (site %#x, stub %#x); activation always sent (site %#x, stub %#x)' % (dst, call, cave, je, cave2))
+    print('%s: WM_TAKE_FOCUS refused for caption-less popups (site %#x, stub %#x); activation always sent (site %#x, stub %#x); ' \
+          'taskbar-only tool windows skip Alt+Tab (site %#x, stub %#x)' % (dst, call, cave, je, cave2, call3, cave3))
 
 
 if __name__ == '__main__':
