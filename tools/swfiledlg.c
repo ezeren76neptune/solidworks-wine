@@ -287,7 +287,7 @@ static HRESULT run_kdialog(struct dialog *d, HWND owner)
     /* starting folder and name */
     if (d->folder) start = item_path(d->folder);
     if (!start && d->default_folder) start = item_path(d->default_folder);
-    if (!start)
+    if (!start && d->inner)
     {
         IShellItem *cur = NULL;
         if (SUCCEEDED(IFileDialog_GetFolder(d->inner, &cur)) && cur) { start = item_path(cur); IShellItem_Release(cur); }
@@ -407,7 +407,7 @@ wait_done:
                 {
                     release(d->filename);
                     d->filename = strdupW(PathFindFileNameW(first));
-                    if (d->filename) IFileDialog_SetFileName(d->inner, d->filename);
+                    if (d->filename && d->inner) IFileDialog_SetFileName(d->inner, d->filename);
                 }
                 release(first);
                 hr = S_OK;
@@ -869,6 +869,69 @@ static const IClassFactoryVtbl factory_vtbl =
 {
     factory_QueryInterface, factory_AddRef, factory_Release, factory_CreateInstance, factory_LockServer
 };
+
+/* ---- SHBrowseForFolderW, the older folder picker (SOLIDWORKS' File Locations), see shell32_browse.c ---- */
+
+static LRESULT CALLBACK browse_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WCHAR *sel = (WCHAR *)GetWindowLongPtrW(h, GWLP_USERDATA);   /* MAX_PATH characters */
+
+    if (sel && lp && (msg == BFFM_SETSELECTIONW || msg == BFFM_SETSELECTIONA))
+    {
+        if (!wp) SHGetPathFromIDListW((PCIDLIST_ABSOLUTE)lp, sel);
+        else if (msg == BFFM_SETSELECTIONW) lstrcpynW(sel, (const WCHAR *)lp, MAX_PATH);
+        else MultiByteToWideChar(CP_ACP, 0, (const char *)lp, -1, sel, MAX_PATH);
+        sel[MAX_PATH - 1] = 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* the folder to start in: what the caller's callback selects on BFFM_INITIALIZED, else its root */
+static void browse_start(BROWSEINFOW *bi, WCHAR *sel)
+{
+    sel[0] = 0;
+    if (bi->lpfn)
+    {
+        HWND h = CreateWindowExW(0, L"Static", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+        if (h)
+        {
+            SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)sel);
+            SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)browse_proc);
+            bi->lpfn(h, BFFM_INITIALIZED, 0, bi->lParam);
+            DestroyWindow(h);
+        }
+    }
+    if (!sel[0] && bi->pidlRoot) SHGetPathFromIDListW(bi->pidlRoot, sel);
+}
+
+/* FALSE leaves the call to Wine's own dialog */
+BOOL WINAPI SwBrowseForFolderW(BROWSEINFOW *bi, PIDLIST_ABSOLUTE *result)
+{
+    struct dialog d = {0};
+    WCHAR sel[MAX_PATH], env[8], *path;
+    HRESULT hr, init;
+
+    if (!bi || (bi->ulFlags & (BIF_BROWSEINCLUDEFILES | BIF_BROWSEFORCOMPUTER | BIF_BROWSEFORPRINTER))) return FALSE;
+    if (GetEnvironmentVariableW(L"SW_FILEDLG", env, 8) && !lstrcmpiW(env, L"wine")) return FALSE;
+    init = CoInitialize(NULL);
+    browse_start(bi, sel);
+    d.options = FOS_PICKFOLDERS;
+    d.title = (WCHAR *)bi->lpszTitle;
+    if (sel[0]) d.folder = path_item(sel);
+    hr = run_kdialog(&d, bi->hwndOwner);
+    *result = NULL;
+    if (hr == S_OK && (path = item_path(d.results[0])))
+    {
+        if (bi->pszDisplayName) lstrcpynW(bi->pszDisplayName, PathFindFileNameW(path), MAX_PATH);
+        *result = ILCreateFromPathW(path);
+        release(path);
+    }
+    clear_results(&d);
+    release(d.filename);
+    if (d.folder) IShellItem_Release(d.folder);
+    if (SUCCEEDED(init)) CoUninitialize();
+    return hr != E_FAIL;
+}
 
 HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **ppv)
 {

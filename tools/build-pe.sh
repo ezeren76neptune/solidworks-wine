@@ -25,6 +25,7 @@ LIBRARY swfiledlg
 EXPORTS
     DllGetClassObject PRIVATE
     DllCanUnloadNow PRIVATE
+    SwBrowseForFolderW
 EOF
 podman run --rm --userns=keep-id --security-opt label=disable -v "$PWD:/src" -w /src "$IMAGE" \
     x86_64-w64-mingw32-gcc -O2 -Wall -shared -s -static-libgcc -Wl,--no-insert-timestamp -o build/swfiledlg.dll \

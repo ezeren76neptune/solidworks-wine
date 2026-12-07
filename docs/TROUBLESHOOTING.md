@@ -35,12 +35,15 @@ Dassault's own logs are in:
 | A "no license" error on the next start | Seen once, after a start that had crashed. Stopping everything with `bin/sw-wine wineserver -k` and starting again got past it |
 | "Segoe UI is not available" when opening parts | The font replacements are missing from the prefix (older installs): re-run the font lines of `install/setup-prefix.sh`. The message itself is harmless |
 | Typing in a PropertyManager box keeps only the first character | The patched `winex11.so` isn't in use: look for a `patch-winex11-focus` message in the wrapper's output |
+| An empty error box when placing a component from Insert Component's "Open documents" | The patched `user32.dll` isn't in use: look for "replaced: OpenClipboard" in the wrapper's output, run `tools/build.sh` after updating this repo, close SOLIDWORKS and restart Wine (`bin/sw-wine wineserver -k`). See [FIXES.md](FIXES.md) |
 | Open/Save show Wine's dialog instead of KDE's | `tools/build/swfiledlg.dll` is missing (run `tools/build-pe.sh`), `kdialog` isn't installed, or `SW_FILEDLG=wine` is set. The wrapper re-registers the DLL on the next start |
 | Hovering the SOLIDWORKS taskbar button shows no entry per document | `tools/build/swtaskbar.dll` is missing (run `tools/build-pe.sh`), or `SW_TASKBAR=wine` is set. The wrapper registers the DLL when it starts, so restart SOLIDWORKS after building it |
 | SOLIDWORKS uses a full CPU core or stops responding after you pick a document in the taskbar | A restore loop between Wine and the window manager in the first `swtaskbar.dll`: run `tools/build-pe.sh` and restart SOLIDWORKS. `SW_TASKBAR=wine` turns the entries off. `tools/tests/taskbar-harness.sh` checks for it without SOLIDWORKS or your desktop |
 | Each open document also shows up in Alt+Tab | The patched `winex11.so` isn't in use: look for "taskbar-only tool windows skip Alt+Tab" in the `patch-winex11-focus` output |
 | The document you are working in has no entry of its own under the SOLIDWORKS taskbar button | Expected: SOLIDWORKS' own entry, with its live preview and the document's name first in its title, stands for the active document (see [FIXES.md](FIXES.md)) |
 | A document's taskbar preview is black | Known limit for an entry that comes back after it was picked. Otherwise create `C:\swtaskbar.log` in the prefix and restart SOLIDWORKS: the DLL appends what happened to each picture |
+| The McMaster-Carr task pane is blank | The patched `kernelbase.dll`, `user32.dll` or `ntdll.dll` isn't in use: look for "replaced: OpenFileMappingW", "exports added: GetPointerDevice" and a `patch-ntdll-setjmp` error in the wrapper's output, and restart the prefix (`bin/sw-wine wineserver -k`) |
+| A SOLIDWORKS window is half off screen after dragging it out of maximized | Fixed in `swtaskbar.dll` (a stored normal size that is too small is ignored). To rescue a window now: maximize it from the taskbar button's menu, or move it with a KWin script, then restart SOLIDWORKS |
 | `wineserver -w` never returns | Expected once the 3DEXPERIENCE Launcher service runs. Use `bin/sw-wine wineserver -k` |
 | The installer stops on an MSI other than SOLIDWORKS | Find the failing action in the MSI log (`/l*v`). The tools `C:\swtools\msisql.exe` and `msifeat.exe` (from `install/build-msi-tools.sh`) can query and edit MSI tables under Wine, as `install/patch-msis.sh` does |
 
@@ -58,3 +61,24 @@ The Installation Manager's own logs are in `prefix/drive_c/users/<you>/AppData/R
 | `install-sim-msi.sh` ends with `msiexec-exit=1603` | Run it again with `WINEDEBUG=err+msi` and look for `execute_script … halted; action …` in `C:\swtools\solidworks-sim-msi-wine.err`: that is the step that failed. Make it continue on error the way the script does for the Toolbox steps |
 | eDrawings: "Could not load file or assembly 'PresentationFramework.Aero2'", or a black window | `install/wpf-fixes.sh` |
 | eDrawings opened from the icon while already open doesn't show the file | Open it from inside eDrawings (File > Open), or start eDrawings with the file when it isn't running |
+
+### Updating SOLIDWORKS for Makers
+
+Before running a mandatory update under Wine:
+
+```bash
+# let the launcher's confirmation box show on the desktop
+bin/sw-wine wine reg add 'HKLM\System\CurrentControlSet\Services\3DEXPERIENCELauncher' /v Type /t REG_DWORD /d 0x110 /f
+# a leftover folder must not fail the uninstall (exit code 145)
+sed -i 's|del "%~f0" \&\& rd /Q "%DSYInstallationDir%" \&\&|del "%~f0" \&\& (rd /Q "%DSYInstallationDir%" \|\| cd .) \&\&|' \
+    "$WINEPREFIX/drive_c/Program Files/Dassault Systemes/SOLIDWORKS 3DEXPERIENCE R2026x/Uninstall.bat"
+bin/sw-wine wineserver -k
+```
+
+The update first uninstalls the old version, then downloads and installs the new one. Make a copy of the prefix first (`cp -a --reflink=always prefix prefix-before-update` on btrfs takes seconds): if the new install fails, you can go back.
+
+| Symptom | Fix |
+|---|---|
+| The update window stays blank or "loading" | The launcher's confirmation box is on a hidden desktop: the first command above, then start again |
+| "Uninstallation Error: Please check all Microsoft Office applications are closed" | Read `C:\ProgramData\DassaultSystemes\3DEXPERIENCELauncher\logs\uninstall_logs\*.stderr.txt`. "must be run from an elevated Command Prompt": the patched `sechost.dll` isn't in use (look for "replaced: StartServiceCtrlDispatcherW"). "Directory is not empty": the `Uninstall.bat` change above |
+| Starting the updater by hand after the old version is gone gives a blank page | It only updates an existing installation. Go back to the copy of the prefix |

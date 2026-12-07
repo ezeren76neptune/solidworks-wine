@@ -8,7 +8,7 @@
 # tree only; the system's Wine files are never modified:
 #   * /dev/ntsync is hidden (Wine's in-process sync asserts under .NET load);
 #   * a hosts file that resolves Wine's 15-character computer name;
-#   * patched copies of ntdll.dll, wininet.dll (64- and 32-bit), shell32.dll, uxtheme.dll,
+#   * patched copies of ntdll.dll, wininet.dll (64- and 32-bit), shell32.dll, uxtheme.dll, user32.dll,
 #     comctl32_v6.dll, win32u.so, winex11.so and wineserver are bound over the system
 #     files (see docs/FIXES.md). Each copy is
 #     keyed by the hash of the system file, so a Wine update regenerates it;
@@ -90,7 +90,7 @@ hash16() { cat "$@" | sha256sum | cut -c1-16; }
 
 # ntdll (required) and wininet: functions Dassault's runtime needs that Wine
 # lacks, injected from the blobs tools/build.sh compiles.
-for b in ntdll_add wininet_add shell32_add uxtheme_add; do
+for b in ntdll_add wininet_add shell32_add uxtheme_add user32_add; do
     [ -e "$BUILD/$b.bin" ] || { echo "sw-wine: run tools/build.sh first" >&2; exit 1; }
 done
 patch_dll() { # dll blob pe-inject-args...   (PATCH_POST=<tools script> IN OUT: applied afterwards)
@@ -107,7 +107,9 @@ patch_dll() { # dll blob pe-inject-args...   (PATCH_POST=<tools script> IN OUT: 
     fi
     BINDS+=(--ro-bind "$out" "$sys")
 }
-patch_dll ntdll.dll ntdll_add --export RtlIsNameInExpression \
+# Also: setjmp/longjmp work on a stack that is 8 bytes off, as the McMaster-Carr add-in's browser engine leaves
+# it; Wine's movdqa saves faulted and the browser's page processes crashed (tools/patch-ntdll-setjmp.py).
+PATCH_POST=patch-ntdll-setjmp.py patch_dll ntdll.dll ntdll_add --export RtlIsNameInExpression \
     --export LdrpHandleTlsData=LdrpHandleTlsData_impl --export LdrpReleaseTlsEntry=LdrpReleaseTlsEntry_impl --ldrp-tls
 # wininet: InternetSetCookieEx2 (sign-in cookie handoff), and no password box for a 401
 # that offers no scheme WinINet can answer (expired sign-in, tools/wininet_errordlg.c).
@@ -125,12 +127,28 @@ if [ -e "$NET32" ]; then
 fi
 # shell32: SOLIDWORKS' "Show in Folder" calls SHOpenFolderAndSelectItems, which in Wine only works
 # with Wine's own explorer; show the file in the Linux file manager instead (tools/shell32_openfolder.c).
-patch_dll shell32.dll shell32_add --replace SHOpenFolderAndSelectItems=SHOpenFolderAndSelectItems_wrap
+# Also SHBrowseForFolderW, the older folder picker (Options > File Locations > Add): KDE's folder dialog
+# through swfiledlg.dll instead of Wine's tree, which let Linux paths (/home/...) into the settings (tools/shell32_browse.c).
+patch_dll shell32.dll shell32_add --replace SHOpenFolderAndSelectItems=SHOpenFolderAndSelectItems_wrap \
+    --replace SHBrowseForFolderW=SHBrowseForFolderW_wrap
 # uxtheme: themed check boxes and buttons hand their own paint DC to the parent through
 # DrawThemeParentBackground; SOLIDWORKS' PropertyManager pages ReleaseDC() it, and Wine then disabled
 # it, so "Draft outward" and the Direction 2 check box stayed blank. The parent now paints into a
 # private memory DC, as with Windows' buffered painting (tools/uxtheme_parentbg.c).
 patch_dll uxtheme.dll uxtheme_add --replace DrawThemeParentBackground=DrawThemeParentBackground_wrap
+# user32: OpenClipboard waits while Wine's own clipboard bridge (__wine_clipboard_manager) has the clipboard
+# open, instead of failing at once: SOLIDWORKS' Insert Component from "Open documents" writes the clipboard
+# through OleSetClipboard, which does not retry, and showed an empty error box (tools/user32_openclipboard.c).
+# GetPointerDevice: missing from Wine, imported by the McMaster-Carr add-in's browser engine (tools/user32_pointerdevice.c).
+patch_dll user32.dll user32_add --replace OpenClipboard=OpenClipboard_wrap --export GetPointerDevice
+# kernelbase: executable and copy-on-write shared-memory views behave as on Windows, or the McMaster-Carr
+# add-in's browser helper quits and its task pane stays blank (tools/kernelbase_mapping.c).
+patch_dll kernelbase.dll kernelbase_add --replace OpenFileMappingW=OpenFileMappingW_wrap \
+    --replace VirtualProtect=VirtualProtect_wrap
+# sechost: a Windows service runs with administrator rights; Wine started services with the limited token, so
+# the 3DEXPERIENCE Launcher service could not uninstall/install a SOLIDWORKS for Makers update (tools/sechost_service.c).
+patch_dll sechost.dll sechost_add --replace StartServiceCtrlDispatcherW=StartServiceCtrlDispatcherW_wrap \
+    --replace StartServiceCtrlDispatcherA=StartServiceCtrlDispatcherA_wrap
 
 # comctl32 v6: the header control crashes on HDM_LAYOUT with a NULL layout, which
 # a SOLIDWORKS task pane sends at startup, and themed toolbars left unpainted slots
@@ -236,7 +254,9 @@ if [ "${1:-}" = wine ] && [ -z "${SW_FILEDLG_SYNCING:-}" ] && [ -e "$BUILD/swfil
     { [ "${SW_FILEDLG:-kde}" = wine ] || ! command -v kdialog >/dev/null; } && FD_WANT=comdlg32.dll
     if [ "$FD_WANT" = swfiledlg.dll ]; then
         FD_DLL="$WINEPREFIX/drive_c/windows/system32/swfiledlg.dll"
-        cmp -s "$BUILD/swfiledlg.dll" "$FD_DLL" || cp "$BUILD/swfiledlg.dll" "$FD_DLL"
+        # replace, never overwrite: a running SOLIDWORKS has the old file mapped
+        cmp -s "$BUILD/swfiledlg.dll" "$FD_DLL" ||
+            { cp "$BUILD/swfiledlg.dll" "$FD_DLL.new" && mv -f "$FD_DLL.new" "$FD_DLL"; }
     fi
     for c in DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7 C0B4E2F3-BA21-4773-8DBA-335EC946EB8B; do
         grep -i -A3 -F "[Software\\\\Classes\\\\CLSID\\\\{$c}\\\\InprocServer32]" "$WINEPREFIX/system.reg" | grep -qi "$FD_WANT" ||
@@ -326,4 +346,45 @@ if [ "${1:-}" = wine ] && [ -z "${SW_PLACES_SYNCING:-}" ] && [ -e "$BUILD/swplac
     fi
 fi
 
-exec bwrap --dev-bind / / "${BINDS[@]}" -- "$@"
+# Every bwrap run makes a new user namespace, and a wineserver left from an earlier run may not
+# ptrace processes in a sibling one: DebugActiveProcess/ReadProcessMemory failed with "access denied".
+# Join the namespace of this prefix's running server instead; each run still gets its own mount namespace.
+# shortcut: two first launches at the same instant still make two namespaces; flock here if that happens.
+USERNS=() SRV=
+find_server() {
+    SRV=
+    [ -d "$WINEPREFIX" ] || return
+    local dir="/tmp/.wine-$UID/server-$(stat -L -c %D "$WINEPREFIX")-$(printf %x "$(stat -L -c %i "$WINEPREFIX")")" p
+    for p in $(pgrep -u "$UID" -x wineserver); do
+        # its lock file stays open for its whole life (its working directory changes while it works)
+        [ -n "$(find "/proc/$p/fd" -lname "$dir/lock" 2>/dev/null)" ] && { SRV=$p; return; }
+    done
+}
+find_server
+# A wineserver keeps the screen layout it saw when it started; the license/update services keep it running
+# after SOLIDWORKS closes, so a monitor connected later was missing (or the wrong size) for the next
+# SOLIDWORKS: windows half off screen, clicks landing elsewhere. When SOLIDWORKS is started and the screens
+# differ from the layout recorded at the server's start, restart the server first, unless something in
+# this prefix that must not be cut off (SOLIDWORKS itself, an installer or updater) is running.
+LAYOUT=$(xrandr --listmonitors 2>/dev/null | awk 'NR > 1 {print $3}' | sort | tr '\n' ' ')
+if [ -n "$SRV" ] && [ -n "$LAYOUT" ] && [ "${1:-}" = wine ] && [ -e "$WINEPREFIX/.sw-layout" ] &&
+        [ "$(cat "$WINEPREFIX/.sw-layout")" != "$LAYOUT" ] &&
+        printf '%s ' "${@:2}" | grep -qiE 'sldworks|solidworks|\.sld(prt|asm|drw)|SldPart|SldAssem|SldDraw'; then
+    BUSY=
+    for p in $(pgrep -u "$UID" -f '^[A-Za-z]:\\'); do
+        tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | grep -qxF "WINEPREFIX=$WINEPREFIX" || continue
+        tr '\0' ' ' < "/proc/$p/cmdline" | grep -qiE '(sldworks|msiexec|setup|SWXDesktopUpdate|sldIM|StartTUI|DSYIns[A-Za-z]*|Uninstall)[^\\]*\.(exe|bat)' &&
+            { BUSY=1; break; }
+    done
+    if [ -z "$BUSY" ]; then
+        echo "sw-wine: the screens changed since this prefix's Wine started; restarting it" >&2
+        "$0" wineserver -k
+        for _ in $(seq 50); do kill -0 "$SRV" 2>/dev/null || break; sleep 0.2; done
+        SRV=
+    fi
+fi
+# record the layout the next server starts with (this run starts it)
+[ -z "$SRV" ] && [ -n "$LAYOUT" ] && [ "${1:-}" = wine ] && [ -d "$WINEPREFIX" ] && echo "$LAYOUT" > "$WINEPREFIX/.sw-layout"
+[ -n "$SRV" ] && [ "$(readlink "/proc/$SRV/ns/user")" != "$(readlink /proc/self/ns/user)" ] &&
+    { exec 9<"/proc/$SRV/ns/user" && USERNS=(--userns 9); } 2>/dev/null
+exec bwrap "${USERNS[@]}" --dev-bind / / "${BINDS[@]}" -- "$@"

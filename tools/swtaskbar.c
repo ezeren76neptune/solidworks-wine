@@ -36,7 +36,7 @@
  * details matter (found under a headless KWin): the window must be shown before it is made layered,
  * or Wine never draws it, and its alpha must be 1, not 0, or KWin asks it for no frame. Without a
  * usable picture the preview is a card with the document's name. If the file C:\swtaskbar.log
- * exists, what happened to the pictures is appended to it. Test: tools/debug/thumbharness.py.
+ * exists, what happened to the pictures is appended to it. Test: tools/tests/thumbharness.py.
  *
  * Built by build-pe.sh with MinGW. Exports DllGetClassObject, DllCanUnloadNow. */
 #define COBJMACROS
@@ -364,14 +364,60 @@ static void reorder_title(HWND frame)
     SetPropW(frame, prop_title, copy);
 }
 
+/* Dragging the title bar of a maximized window: Windows restores it under the mouse and moves it on; Wine does
+   neither move nor resize a maximized window (X11DRV_SysCommand and its own move loop both give up), so a maximized
+   SOLIDWORKS, which draws its own title bar, could not be dragged at all. Wait until the mouse really moves with the
+   button held (a click or double-click stays as it was), then restore the window with the same spot of its title
+   bar under the mouse; the caller then starts an ordinary move. TRUE when restored, with *pt the mouse position. */
+static BOOL drag_restore(HWND hwnd, POINT *pt)
+{
+    WINDOWPLACEMENT place = { sizeof(place) };
+    int cx = GetSystemMetrics(SM_CXDRAG), cy = GetSystemMetrics(SM_CYDRAG), w, h, left, top;
+    DWORD end = GetTickCount() + 15000;
+    POINT start;
+    RECT r;
+    MSG msg;
+
+    GetCursorPos(&start);
+    for (;;)
+    {
+        /* let Wine read the X events (it does so in this thread) without taking messages off the queue */
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+        if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) return FALSE;
+        GetCursorPos(pt);
+        if (abs(pt->x - start.x) > cx || abs(pt->y - start.y) > cy) break;
+        if ((int)(GetTickCount() - end) > 0) return FALSE;
+        Sleep(10);
+    }
+    if (!GetWindowRect(hwnd, &r) || r.right <= r.left || !GetWindowPlacement(hwnd, &place)) return FALSE;
+    w = place.rcNormalPosition.right - place.rcNormalPosition.left;
+    h = place.rcNormalPosition.bottom - place.rcNormalPosition.top;
+    /* a stored normal size can be useless (SOLIDWORKS had 1920 x 233): then use 2/3 of the maximized size */
+    if (w * 5 < (r.right - r.left) * 2 || h * 5 < (r.bottom - r.top) * 2 || w >= r.right - r.left)
+        w = (r.right - r.left) * 2 / 3, h = (r.bottom - r.top) * 2 / 3;
+    left = pt->x - MulDiv(start.x - r.left, w, r.right - r.left);
+    top = pt->y - (start.y - r.top);
+    SetRect(&place.rcNormalPosition, left, top, left + w, top + h);
+    place.showCmd = SW_SHOWNORMAL;
+    place.flags = 0;
+    SetWindowPlacement(hwnd, &place);
+    return !IsZoomed(hwnd);
+}
+
 static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    POINT pt;
+
     WNDPROC proc = GetPropW(hwnd, prop_proc);
     WCHAR *title = GetPropW(hwnd, prop_title);
     LRESULT ret;
 
     switch (msg)
     {
+    case WM_SYSCOMMAND:
+        if ((wp & 0xfff0) == SC_MOVE && (wp & 0x0f) && IsZoomed(hwnd) && drag_restore(hwnd, &pt))
+            return CallWindowProcW(proc, hwnd, msg, wp, MAKELPARAM(pt.x, pt.y));
+        break;
     case WM_SETTEXT:    /* the program sees and stores its own title first */
         HeapFree(GetProcessHeap(), 0, RemovePropW(hwnd, prop_title));
         ret = CallWindowProcW(proc, hwnd, msg, wp, lp);

@@ -51,6 +51,11 @@ for f in 'Segoe UI=Noto Sans' 'Segoe UI Semibold=Noto Sans SemiBold' 'Segoe UI L
          'Segoe UI Historic=Noto Sans'; do
     reg 'HKCU\Software\Wine\Fonts\Replacements' /v "${f%%=*}" /d "${f#*=}"
 done
+# SOLIDWORKS adds every opened/saved document to Windows' recent documents (SHAddToRecentDocs).
+# Wine writes "<file>.lnk", then "<file> (2).lnk", (3), ... instead of reusing it, and when the
+# prefix has no Recent folder it writes them into the document's own folder. SOLIDWORKS keeps its
+# own recent list, so turn the Windows one off.
+reg 'HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' /v NoRecentDocsHistory /t REG_DWORD /d 1
 # SOLIDWORKS' helpers crash-probe a lot; don't pop up Wine's crash dialog.
 reg 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0
 # The WebView2 sign-in page started only with this.
