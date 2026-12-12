@@ -106,6 +106,10 @@ patch_dll() { # dll blob pe-inject-args...   (PATCH_POST=<tools script> IN OUT: 
         rm -f "$out.tmp"
     fi
     BINDS+=(--ro-bind "$out" "$sys")
+    # Wine maps the prefix's system32 copy when there is one; a copy made before the patch existed is the
+    # unpatched file, so cover it too
+    local pc="$WINEPREFIX/drive_c/windows/system32/$1"
+    [ -e "$pc" ] && cmp -s "$pc" "$sys" && BINDS+=(--ro-bind "$out" "$pc")
 }
 # Also: setjmp/longjmp work on a stack that is 8 bytes off, as the McMaster-Carr add-in's browser engine leaves
 # it; Wine's movdqa saves faulted and the browser's page processes crashed (tools/patch-ntdll-setjmp.py).
@@ -149,6 +153,14 @@ patch_dll kernelbase.dll kernelbase_add --replace OpenFileMappingW=OpenFileMappi
 # the 3DEXPERIENCE Launcher service could not uninstall/install a SOLIDWORKS for Makers update (tools/sechost_service.c).
 patch_dll sechost.dll sechost_add --replace StartServiceCtrlDispatcherW=StartServiceCtrlDispatcherW_wrap \
     --replace StartServiceCtrlDispatcherA=StartServiceCtrlDispatcherA_wrap
+# dwmapi: Wine reports desktop composition on but DwmExtendFrameIntoClientArea is a stub, so SOLIDWORKS'
+# right-drag mouse gesture wheel, drawn as a DWM "sheet of glass" popup, showed a black box where it should
+# be see-through. Such popups now get black as a colour key (tools/dwmapi_glass.c).
+patch_dll dwmapi.dll dwmapi_add --replace DwmExtendFrameIntoClientArea=DwmExtendFrameIntoClientArea_wrap
+# opengl32: on NVIDIA, SOLIDWORKS asks wglChoosePixelFormatARB for an accumulation buffer and copy swaps;
+# NVIDIA's GLX has no such window format, the call found none and the 3D view stayed black. A request that
+# finds nothing is retried without those two wishes (tools/opengl32_choosepf.c).
+patch_dll opengl32.dll opengl32_add --replace wglGetProcAddress=wglGetProcAddress_wrap
 
 # comctl32 v6: the header control crashes on HDM_LAYOUT with a NULL layout, which
 # a SOLIDWORKS task pane sends at startup, and themed toolbars left unpainted slots
@@ -196,23 +208,24 @@ if [ "$SW_GPU" = nvidia ]; then
             python3 -I "$TOOLS/patch-win32u-memdc.py" "$W32U_NV.fb" "$W32U_NV" >&2
         rm -f "$W32U_NV.fb"
     fi
-    if [ -e "$W32U_NV" ]; then
-        W32U_BIND="$W32U_NV"
-        if [ "${1:-}" = wine ] && [ -z "${SW_NV_REG:-}" ] && [ -e "$WINEPREFIX/user.reg" ] &&
-                ! grep -qF '"DisabledExtensions"="GL_KTX_buffer_region"' "$WINEPREFIX/user.reg"; then
+    # Wine 11.22 moved the code patch-win32u-nvidia.py changes, and no longer needs it: with
+    # GLX_EXT_no_config_context (NVIDIA has it) contexts carry no pixel format, so nothing hits
+    # BadMatch, and Wine's own framebuffer surfaces (EmulateModeset, set for sldworks.exe below) give
+    # the separate front and back buffers. Tested with SOLIDWORKS 2026 on an RTX 3070.
+    [ -e "$W32U_NV" ] && W32U_BIND="$W32U_NV"
+    if [ "${1:-}" = wine ] && [ -z "${SW_NV_REG:-}" ] && [ -e "$WINEPREFIX/user.reg" ]; then
+        grep -qF '"DisabledExtensions"="GL_KTX_buffer_region"' "$WINEPREFIX/user.reg" ||
             SW_FOLDER_SYNCING=1 SW_NV_REG=1 SW_PLACES_SYNCING=1 SW_FILEDLG_SYNCING=1 "$0" wine reg add \
                 'HKCU\Software\Wine\AppDefaults\sldworks.exe\OpenGL' /v DisabledExtensions /d GL_KTX_buffer_region /f >/dev/null
+        if [ ! -e "$W32U_NV" ] && ! grep -qF '"EmulateModeset"="Y"' "$WINEPREFIX/user.reg"; then
+            SW_FOLDER_SYNCING=1 SW_NV_REG=1 SW_PLACES_SYNCING=1 SW_FILEDLG_SYNCING=1 "$0" wine reg add \
+                'HKCU\Software\Wine\AppDefaults\sldworks.exe\X11 Driver' /v EmulateModeset /d Y /f >/dev/null
         fi
-    else
-        # Without the patches the 3D view never updates on NVIDIA (and a session like that
-        # wedged once). Fall back to the integrated GPU rather than start a broken session.
-        MSG="NVIDIA mode needs a patch that does not fit this Wine build; starting on the integrated GPU instead."
-        echo "sw-wine: $MSG" >&2
-        [ "${1:-}" = wine ] && command -v notify-send >/dev/null &&
-            notify-send -a SOLIDWORKS "SOLIDWORKS: NVIDIA mode unavailable" "$MSG" 2>/dev/null
-        unset __NV_PRIME_RENDER_OFFLOAD __GLX_VENDOR_LIBRARY_NAME DXVK_FILTER_DEVICE_NAME
-        SW_GPU=
     fi
+elif [ "${1:-}" = wine ] && [ -z "${SW_NV_REG:-}" ] && grep -qF '"EmulateModeset"="Y"' "$WINEPREFIX/user.reg" 2>/dev/null; then
+    # the integrated GPU needs no framebuffer surfaces: leave its rendering as it always was
+    SW_FOLDER_SYNCING=1 SW_NV_REG=1 SW_PLACES_SYNCING=1 SW_FILEDLG_SYNCING=1 "$0" wine reg delete \
+        'HKCU\Software\Wine\AppDefaults\sldworks.exe\X11 Driver' /v EmulateModeset /f >/dev/null 2>&1
 fi
 [ -n "$W32U_BIND" ] && BINDS+=(--ro-bind "$W32U_BIND" "$W32U")
 
