@@ -63,3 +63,35 @@ __attribute__((ms_abi)) void *wglGetProcAddress_wrap(const char *name)
     if (want[i] || name[i]) return p;
     return (void *)ChoosePixelFormatARB_wrap;
 }
+
+/* glDrawBuffer(GL_FRONT) that also draws into the back buffer, on NVIDIA. SOLIDWORKS draws its
+ * FeatureManager hover highlight (orange edges) into the front buffer and then refreshes the area
+ * by copying it from the back buffer. On the integrated GPU Wine renders a child window's front
+ * buffer through its back buffer, so the copy kept the edges; in NVIDIA mode (Wine's framebuffer
+ * surfaces) front and back are separate and the copy erased them straight away: the highlight
+ * only flashed up when the pointer left the tree. Front-buffer drawing now goes to both buffers,
+ * as on the integrated GPU. A back-to-front copy then copies the back buffer onto itself, which
+ * changes nothing. Other GPUs and draw buffers are unchanged. */
+typedef __attribute__((ms_abi)) void (*drawbuf_t)(unsigned int);
+typedef __attribute__((ms_abi)) void (*drawbufs_t)(int, const unsigned int *);
+typedef __attribute__((ms_abi)) const unsigned char *(*getstr_t)(unsigned int);
+
+__attribute__((used)) const volatile int slot_glDrawBuffer = 0x5a5a5a5a;
+__attribute__((used)) const volatile int slot_glGetString = 0x5a5a5a5a;
+
+#define GL_FRONT_LEFT 0x0400
+#define GL_BACK_LEFT 0x0402
+#define GL_FRONT 0x0404
+#define GL_VENDOR 0x1f00
+
+__attribute__((ms_abi)) void glDrawBuffer_wrap(unsigned int buf)
+{
+    static const unsigned int both[2] = { GL_FRONT_LEFT, GL_BACK_LEFT };
+    const unsigned char *vendor;
+    drawbufs_t bufs;
+
+    if ((buf == GL_FRONT || buf == GL_FRONT_LEFT) && (vendor = SLOT(getstr_t, glGetString)(GL_VENDOR)) &&
+        vendor[0] == 'N' && vendor[1] == 'V' && (bufs = (drawbufs_t)SLOT(getproc_t, wglGetProcAddress)("glDrawBuffers")))
+        bufs(2, both);
+    else SLOT(drawbuf_t, glDrawBuffer)(buf);
+}
