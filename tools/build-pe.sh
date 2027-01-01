@@ -54,6 +54,11 @@ podman run --rm --userns=keep-id --security-opt label=disable -v "$PWD:/src" -w 
     x86_64-w64-mingw32-gcc -O2 -Wall -s -static-libgcc -Wl,--no-insert-timestamp -o build/autoattach.exe \
         autoattach.c
 ls -l build/autoattach.exe
+# Repair mouse input in the layered eDrawings 2027 model view.
+podman run --rm --userns=keep-id --security-opt label=disable -v "$PWD:/src" -w /src "$IMAGE" \
+    x86_64-w64-mingw32-gcc -O2 -Wall -s -municode -static-libgcc -Wl,--no-insert-timestamp \
+        -o build/edrawings-input.exe edrawings-input.c -luser32 -lgdi32
+ls -l build/edrawings-input.exe
 # glu32.dll: Wine's has no NURBS curves and ends the program when one is drawn, as SOLIDWORKS' spline tool does.
 # This is Mesa's GLU, the same SGI code Wine took the rest of its glu32 from (docs/FIXES.md)
 GLU=glu-9.0.3 GLU_SHA=bd43fe12f374b1192eb15fe20e45ff456b9bc26ab57f0eee919f96ca0f8a330f

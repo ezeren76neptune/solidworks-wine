@@ -142,8 +142,51 @@ Reported by @cross-blip in [issue #14](https://github.com/ezeren76neptune/solidw
 | Needs a setting | On NVIDIA, sketch edges were hard to see with "Enhanced graphics performance" on. Turn it off (Tools > Options > Performance), or `bin/sw-wine wine reg add 'HKCU\Software\SolidWorks\SOLIDWORKS 2027\Performance' /v 'Use Performance Pipeline 2020' /t REG_DWORD /d 0 /f` |
 | Seen once | Changing the display layout while SOLIDWORKS was running left its main window off-screen |
 
-eDrawings 2027 had three problems there. The reporter fixed them with a helper tied to that Podman launcher; it is not part of this repo:
+eDrawings 2027 had the following problems there. The standalone helpers below cover model input, virtual desktop sizing, and the missing desktop title bar.
 
 - **Clicks and middle-button rotation don't reach the 3D view**, though Animate moves the model. A layered WPF window (`HwndWrapper…`) lies over the native view (`EDW_WPF_Win`). Cutting the model area out of the layered window's input region, but not the view toolbar, made both work.
-- **A maximized viewer is cut off at the right and bottom** in a named Wine virtual desktop with display scaling (a 2560 x 1440 desktop in a 1706 x 960 XWayland window). Resizing it to the X11 client area fixed it.
+- **A maximized viewer is cut off at the right and bottom** in a named Wine virtual desktop with display scaling. The reporter saw a 2560 × 1440 Wine desktop in a 1706 × 960 XWayland client. In the [December 25 retest](https://github.com/ezeren76neptune/solidworks-wine/issues/14#issuecomment-8070700075), Wine's desktop dropped to 1024 × 768 when the external display was disabled. Fitting both windows to the available bounds kept the controls visible, and the outer window returned to 1706 × 960 when the display came back.
 - **The viewer's own minimize button restores it at once**, also in the virtual desktop. Passing its `EVENT_SYSTEM_MINIMIZESTART` on to KDE as `WM_CHANGE_STATE` (`IconicState`) kept it minimized.
+- **Dragging the viewer's header does not move a named Wine desktop.** On KDE/XWayland, Wine requested zero decorations for the outer window. Restoring KDE's title bar made it possible to drag the desktop itself and use its window controls.
+
+#### eDrawings 2027 mouse input helper
+
+If Animate moves a model but face clicks and middle-button drags do not reach it, build the optional helper with `tools/build-pe.sh`. With MinGW-w64 installed locally, you can also build just the helper from the repository root:
+
+```bash
+mkdir -p tools/build
+x86_64-w64-mingw32-gcc -O2 -Wall -municode -o tools/build/edrawings-input.exe \
+    tools/edrawings-input.c -luser32 -lgdi32
+```
+
+Start exactly one eDrawings instance and run the helper from a second terminal. Use the same `WINEPREFIX` and Wine wrapper for both:
+
+```bash
+bin/sw-wine wine tools/build/edrawings-input.exe
+```
+
+If you start eDrawings in a named Wine virtual desktop, pass that desktop's name as the only argument, for example `bin/sw-wine wine tools/build/edrawings-input.exe eDrawings`. Leave the helper running while using the viewer. It exits when the viewer closes. The helper runs as a Windows executable and does not need a particular Linux launcher or container at runtime.
+
+The helper adjusts the WPF overlay region only where it covers the native graphics view, keeps the view toolbar, and restores the prior region when the model view disappears. The workaround targets the window layout observed in eDrawings 2027.
+
+#### Fit eDrawings to a named Wine virtual desktop
+
+For right or bottom clipping, build `edrawings-input.exe` using the MinGW-w64 command above and open exactly one eDrawings instance in a named desktop. While the outer desktop is visible and at your preferred size, run the host helper with `python-xlib` installed:
+
+```bash
+python3 tools/edrawings-window.py --fit-desktop eDrawings -- wine tools/build/edrawings-input.exe
+```
+
+Use the same `WINEPREFIX`, Wine command, and desktop name as the viewer. For a viewer started with the project's wrapper, put `bin/sw-wine wine tools/build/edrawings-input.exe` after `--`. The host script needs the viewer's X11 display (Xorg or XWayland) and an EWMH window manager that handles client resize requests.
+
+This mode fits the maximized viewer to both the current Win32 desktop and the outer X11 client. It asks the window manager to shrink the outer client when Wine's desktop shrinks and grow it back up to the starting client size when room returns. It updates Wine's fixed-size X11 hints when required for a resize and restores the previous hints if Wine has left them untouched. It keeps manually restored and minimized viewers out of the sizing operation and leaves outer maximized or fullscreen sizing to the window manager. Start the mouse-input and title-bar helpers separately if you also need them. Stop sizing with Ctrl+C. The sizing helper also exits when eDrawings or its desktop closes.
+
+#### KDE/XWayland title bar for a named Wine desktop
+
+If the viewer fills a named desktop and the window has no KDE title bar, run the following from the host graphical session after opening eDrawings. The script needs `python-xlib` and the same X11 display as the Wine window. Replace `eDrawings` with the name passed to Wine's `explorer /desktop=` if you use a different name.
+
+```bash
+python3 tools/edrawings-window.py eDrawings
+```
+
+Drag the outer KDE title bar to move the window. Use its minimize button to hide the whole Wine desktop. Leave the script running to catch changes to Wine's decoration hints. It exits when the desktop window is destroyed. This helper was tested in KDE Plasma on Wayland with XWayland and Wine 11.23.
